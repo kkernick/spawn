@@ -155,16 +155,6 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "parking_lot"
-version = "0.12.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
-dependencies = [
- "lock_api 0.4.14",
- "parking_lot_core 0.9.12",
-]
-
-[[package]]
-name = "parking_lot"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a9cf937ca4e1d0b7578784559063422fc39ae7c5a00f02471f2614d5486fd226"
@@ -305,7 +295,7 @@ dependencies = [
  "landlock",
  "log",
  "nix",
- "parking_lot 0.13.0",
+ "parking_lot",
  "rayon",
  "seccomp",
  "signal-hook",
@@ -353,10 +343,10 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 [[package]]
 name = "user"
 version = "0.1.0"
-source = "git+https://github.com/kkernick/user#9955c79f14cee5c734e1dde9797e4a58cc20f738"
+source = "git+https://github.com/kkernick/user#7e3fc1b6097485c6f1c53dfa6f441ed3d2231be5"
 dependencies = [
  "nix",
- "parking_lot 0.12.5",
+ "parking_lot",
 ]
 
 [[package]]
