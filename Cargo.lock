@@ -69,9 +69,9 @@ dependencies = [
  "cfg-if",
  "crossbeam-utils",
  "hashbrown",
- "lock_api",
+ "lock_api 0.4.14",
  "once_cell",
- "parking_lot_core",
+ "parking_lot_core 0.9.12",
 ]
 
 [[package]]
@@ -99,9 +99,9 @@ checksum = "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1"
 [[package]]
 name = "landlock"
 version = "0.1.0"
-source = "git+https://github.com/kkernick/landlock#a3d22214f39ea9506951be4e6615b8a3b9523e43"
+source = "git+https://github.com/kkernick/landlock#1f40f712d3f5ab4544ce2e80ee30a4cb0af971a2"
 dependencies = [
- "nix 0.31.4",
+ "nix",
  "thiserror",
 ]
 
@@ -121,22 +121,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "lock_api"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65d91b22da179613dcf4d6ec8349563f52a363f6849e03b00dd0a185ec4a59af"
+dependencies = [
+ "scopeguard",
+]
+
+[[package]]
 name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
-
-[[package]]
-name = "nix"
-version = "0.31.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
-dependencies = [
- "bitflags",
- "cfg-if",
- "cfg_aliases",
- "libc",
-]
 
 [[package]]
 name = "nix"
@@ -162,8 +159,18 @@ version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
 dependencies = [
- "lock_api",
- "parking_lot_core",
+ "lock_api 0.4.14",
+ "parking_lot_core 0.9.12",
+]
+
+[[package]]
+name = "parking_lot"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9cf937ca4e1d0b7578784559063422fc39ae7c5a00f02471f2614d5486fd226"
+dependencies = [
+ "lock_api 0.5.0",
+ "parking_lot_core 0.10.0",
 ]
 
 [[package]]
@@ -174,7 +181,19 @@ checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
 dependencies = [
  "cfg-if",
  "libc",
- "redox_syscall",
+ "redox_syscall 0.5.18",
+ "smallvec",
+ "windows-link",
+]
+
+[[package]]
+name = "parking_lot_core"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
+dependencies = [
+ "libc",
+ "redox_syscall 0.9.5",
  "smallvec",
  "windows-link",
 ]
@@ -227,6 +246,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "redox_syscall"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
+dependencies = [
+ "bitflags",
+]
+
+[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -237,7 +265,7 @@ name = "seccomp"
 version = "0.1.0"
 source = "git+https://github.com/kkernick/seccomp#aae7ad8e304a5ad0ceee18b134355a345cf75bb0"
 dependencies = [
- "nix 0.32.0",
+ "nix",
  "thiserror",
 ]
 
@@ -276,8 +304,8 @@ dependencies = [
  "dashmap",
  "landlock",
  "log",
- "nix 0.32.0",
- "parking_lot",
+ "nix",
+ "parking_lot 0.13.0",
  "rayon",
  "seccomp",
  "signal-hook",
@@ -325,10 +353,10 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 [[package]]
 name = "user"
 version = "0.1.0"
-source = "git+https://github.com/kkernick/user#b105b9ef01f100375392961d6e278da2d41cc5df"
+source = "git+https://github.com/kkernick/user#9955c79f14cee5c734e1dde9797e4a58cc20f738"
 dependencies = [
- "nix 0.31.4",
- "parking_lot",
+ "nix",
+ "parking_lot 0.12.5",
 ]
 
 [[package]]

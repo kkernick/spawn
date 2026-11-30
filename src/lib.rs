@@ -147,7 +147,7 @@ mod tests {
             .spawn()?;
 
         let output = handle.output()?.read_blocking()?;
-        assert!(output.trim().is_empty());
+        assert_eq!(output.trim(), "");
         Ok(())
     }
 
