@@ -2,20 +2,24 @@
 //! UID/GID, and File Stream handling.
 
 use crate::{
-    NULL, clear_capabilities, cond_pipe,
+    ALL_CAPS, NULL, clear_capabilities, cond_pipe,
     handle::Handle,
     logger,
     which::{self, SpawnWhich, Which},
 };
 use caps::{Capability, CapsHashSet};
-use dashmap::{DashMap, DashSet, mapref::one::RefMut};
+use dashmap::{DashMap, mapref::one::RefMut};
 use log::trace;
 use nix::{
-    errno,
+    errno::{self, Errno},
+    fcntl::OFlag,
     libc::{STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO},
     spawn::{PosixSpawnAttr, PosixSpawnFileActions, posix_spawn},
     sys::{prctl, signal::Signal::SIGTERM},
-    unistd::{ForkResult, Pid, close, dup, dup2_stderr, dup2_stdin, dup2_stdout, execve, fork},
+    unistd::{
+        ForkResult, Pid, close, dup2_stderr, dup2_stdin, dup2_stdout, execve, fork, pipe2, read,
+        write,
+    },
 };
 use parking_lot::{Mutex, MutexGuard};
 use std::{
@@ -25,6 +29,7 @@ use std::{
     io,
     os::fd::{AsFd, AsRawFd, OwnedFd, RawFd},
     path::{Path, PathBuf},
+    process::exit,
     str::FromStr,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -93,6 +98,10 @@ pub enum Error {
     /// An error trying to apply the *SECCOMP* Filter.
     #[error("SECCOMP error: {0}")]
     Seccomp(#[from] filter::Error),
+
+    #[cfg(feature = "cache")]
+    #[error("Failed to decode cache data: {0}")]
+    Decode(bitcode::Error),
 }
 
 /// How to handle the standard input/out/error streams
@@ -222,13 +231,13 @@ pub struct Spawner {
     preserve_env: AtomicBool,
 
     /// Don't clear privileges.
-    no_new_privileges: AtomicBool,
+    new_privileges: Mutex<Option<bool>>,
 
     /// Whitelisted capabilities.
-    whitelist: DashSet<Capability>,
+    whitelist: Mutex<Vec<Capability>>,
 
     /// Environment variables
-    env: DashMap<String, String>,
+    env: Mutex<HashMap<String, String>>,
 
     /// A list of other Pids that the eventual Handle should be responsible for,
     /// attached to the main child.
@@ -295,10 +304,10 @@ impl Spawner {
             error: Mutex::new(StreamMode::Share),
 
             preserve_env: AtomicBool::new(false),
-            no_new_privileges: AtomicBool::new(true),
-            whitelist: DashSet::new(),
-            env: DashMap::new(),
-            associated: DashMap::new(),
+            new_privileges: Mutex::new(None),
+            whitelist: Mutex::default(),
+            env: Mutex::default(),
+            associated: DashMap::with_capacity_and_shard_amount(4, 2),
 
             #[cfg(feature = "cache")]
             cache_index: Mutex::new(None),
@@ -391,7 +400,7 @@ impl Spawner {
     /// being cleared.
     #[must_use]
     pub fn cap(self, cap: Capability) -> Self {
-        let _ = self.whitelist.insert(cap);
+        self.whitelist.lock().push(cap);
         self
     }
 
@@ -401,9 +410,7 @@ impl Spawner {
     /// being cleared.
     #[must_use]
     pub fn caps(self, caps: impl IntoIterator<Item = Capability>) -> Self {
-        caps.into_iter().for_each(|cap| {
-            let _ = self.whitelist.insert(cap);
-        });
+        self.whitelist.lock().extend(caps);
         self
     }
 
@@ -420,9 +427,6 @@ impl Spawner {
     /// Sets an environment variable to pass to the process.
     /// Note that if `preserve_env` is set to true, this value will
     /// overwrite the existing value, if it exists.
-    ///
-    /// ## Errors
-    /// `Error::Environment` if the key or value are not valid `CString`s
     #[must_use]
     pub fn env(self, key: impl Into<String>, var: impl Into<String>) -> Self {
         self.env_i(key, var);
@@ -579,24 +583,22 @@ impl Spawner {
 
     /// Add a capability without consuming the `Spawner`.
     pub fn cap_i(&mut self, cap: Capability) {
-        let _ = self.whitelist.insert(cap);
+        self.whitelist.lock().push(cap);
     }
 
     /// Adds a capability set without consuming the `Spawner`.
     pub fn caps_i(&mut self, caps: impl IntoIterator<Item = Capability>) {
-        caps.into_iter().for_each(|cap| {
-            let _ = self.whitelist.insert(cap);
-        });
+        self.whitelist.lock().extend(caps);
     }
 
     /// Set the `NO_NEW_PRIVS` flag without consuming the `Spawner`.
     pub fn new_privileges_i(&self, allow: bool) {
-        self.no_new_privileges.store(!allow, Ordering::Relaxed);
+        *self.new_privileges.lock() = Some(allow);
     }
 
     /// Sets an environment variable to the child process without consuming the `Spawner`.
-    pub fn env_i(&self, key: impl Into<String>, value: impl Into<String>) {
-        let _ = self.env.insert(key.into(), value.into());
+    pub fn env_i(&self, key: impl Into<String>, var: impl Into<String>) {
+        let _ = self.env.lock().insert(key.into(), var.into());
     }
 
     /// Pass an environment variable to the child process without consuming the `Spawner`.
@@ -609,7 +611,7 @@ impl Spawner {
         env::var(&os_key).map_or_else(
             |_| Err(Error::Environment),
             |env| {
-                let _ = self.env.insert(key, env);
+                let _ = self.env.lock().insert(key, env);
                 Ok(())
             },
         )
@@ -627,9 +629,9 @@ impl Spawner {
         let key = key.into();
         let os_key = OsString::from_str(&key).map_err(|_| Error::Environment)?;
         if let Ok(env) = env::var(&os_key) {
-            let _ = self.env.insert(key, env);
+            let _ = self.env.lock().insert(key, env);
         } else {
-            let _ = self.env.insert(key, fallback.into());
+            let _ = self.env.lock().insert(key, fallback.into());
         }
         Ok(())
     }
@@ -775,8 +777,8 @@ impl Spawner {
                 return Err(e.into());
             }
             let mut file = fs::File::create(path)?;
-            let bytes = args[i..].join(" ");
-            file.write_all(bytes.as_bytes())?;
+            let bytes = bitcode::encode(&args[i..]);
+            file.write_all(bytes.as_slice())?;
             *index = None;
             Ok(())
         } else {
@@ -793,10 +795,8 @@ impl Spawner {
     /// If the cache could not be read
     #[cfg(feature = "cache")]
     pub fn cache_read(&self, path: &Path) -> Result<(), Error> {
-        let mut cached: Vec<String> = fs::read_to_string(path)?
-            .split(' ')
-            .map(String::from)
-            .collect();
+        let mut cached: Vec<String> =
+            bitcode::decode(fs::read(path)?.as_slice()).map_err(Error::Decode)?;
         self.args.lock().append(&mut cached);
         Ok(())
     }
@@ -860,8 +860,7 @@ impl Spawner {
 
         let associated: Vec<Handle> = pkg.associated.into_iter().map(|(_, v)| v).collect();
 
-        // Return.
-        let handle = Handle::new(
+        Ok(Handle::new(
             name,
             child,
             #[cfg(feature = "user")]
@@ -871,8 +870,7 @@ impl Spawner {
             stderr,
             associated,
             method,
-        );
-        Ok(handle)
+        ))
     }
 
     /// Determine if we can use `posix_spawn`
@@ -910,12 +908,12 @@ impl Spawner {
         #[cfg(not(feature = "landlock"))]
         let landlock = true;
 
-        self.whitelist.is_empty()
+        self.whitelist.lock().is_empty()
             && seccomp
             && landlock
             && fds
             && self.directory.lock().is_none()
-            && self.no_new_privileges.load(Ordering::Relaxed)
+            && self.new_privileges.lock().is_none_or(|x| !x)
             && user
     }
 
@@ -940,7 +938,7 @@ impl Spawner {
     /// In other words, unless you are actively trying to cause an error, this function will not
     /// throw one.
     #[allow(clippy::too_many_lines, clippy::arithmetic_side_effects)]
-    pub fn spawn(mut self) -> Result<Handle, Error> {
+    pub fn spawn(self) -> Result<Handle, Error> {
         let can_posix = self.can_posix();
 
         let stdout_mode = self.output.into_inner();
@@ -968,24 +966,17 @@ impl Spawner {
         }
 
         if self.preserve_env.load(Ordering::Relaxed) {
-            let environment: HashMap<_, _> = env::vars_os()
-                .filter_map(|(key, value)| {
-                    let key = key.into_string().ok()?;
-                    let value = value.into_string().ok()?;
-
-                    if self.env.contains_key(&key) {
-                        None
-                    } else {
-                        Some((key, value))
-                    }
-                })
-                .collect();
-
-            self.env.extend(environment);
+            let mut env = self.env.lock();
+            for (key, value) in env::vars_os() {
+                if let (Ok(key), Ok(value)) = (key.into_string(), value.into_string()) {
+                    env.entry(key).or_insert(value);
+                }
+            }
         }
 
         let envs: Vec<_> = self
             .env
+            .into_inner()
             .into_iter()
             .filter_map(|(k, v)| CString::from_str(&format!("{k}={v}")).ok())
             .collect();
@@ -1042,7 +1033,7 @@ impl Spawner {
         } else {
             Self::fork_exec(
                 pkg,
-                &self.whitelist.into_iter().collect(),
+                &self.whitelist.into_inner().into_iter().collect(),
                 #[cfg(feature = "seccomp")]
                 {
                     let mut filter = self.seccomp.into_inner();
@@ -1057,7 +1048,7 @@ impl Spawner {
                 #[cfg(feature = "fd")]
                 &self.fds.into_inner(),
                 self.directory.into_inner(),
-                &self.no_new_privileges,
+                self.new_privileges.lock().is_none_or(|x| x),
             )
         }
     }
@@ -1076,92 +1067,130 @@ impl Spawner {
         #[cfg(feature = "landlock")] landlock: Option<Ruleset>,
         #[cfg(feature = "fd")] fds: &Vec<OwnedFd>,
         directory: Option<PathBuf>,
-        no_new_privileges: &AtomicBool,
+        new_privileges: bool,
     ) -> Result<Handle, Error> {
         let cmd_c = &pkg.args_c[0];
 
-        let all = caps::all();
-        let diff: CapsHashSet = all.difference(set).copied().collect();
+        let diff: CapsHashSet = ALL_CAPS.difference(set).copied().collect();
+
+        // Pipe to catch child errors in the parent.
+        // If the child encounters an error, it reports it here.
+        // IF the child successfully execve's, CLOEXEC closes the pipe, and the parent can continue.
+        let comm = pipe2(OFlag::O_CLOEXEC)?;
 
         let fork = unsafe { fork() }.map_err(Error::Fork)?;
         match fork {
-            ForkResult::Parent { child } => Self::parent_arm(child, pkg, Method::ForkExec),
+            ForkResult::Parent { child } => {
+                close(comm.1)?;
+                let mut buf: [u8; 4] = [0; 4];
+                match read(comm.0, &mut buf) {
+                    // If there was nothing to read, the child closed theirs via O_CLOEXEC + execve
+                    Ok(0) => {}
+
+                    // If they returned all four bytes, that's the errno.
+                    Ok(4) => return Err(Error::Errno(Errno::from_raw(i32::from_ne_bytes(buf)))),
+
+                    // Only if the pipe was closed before all bytes could be sent
+                    Ok(_) => return Err(Error::Io(io::ErrorKind::BrokenPipe.into())),
+
+                    // Misc pipe issues.
+                    Err(e) => return Err(e.into()),
+                }
+                Self::parent_arm(child, pkg, Method::ForkExec)
+            }
             ForkResult::Child => {
-                if let Some((read, write)) = pkg.stdin {
-                    let _ = close(write);
-                    let _ = dup2_stdin(read);
-                } else if matches!(pkg.stdin_mode, StreamMode::Discard) {
-                    let _ = dup2_stdin(dup(NULL.as_fd()).unwrap());
-                }
-                #[cfg(feature = "fd")]
-                if let StreamMode::Fd(fd) = pkg.stdin_mode {
-                    let _ = dup2_stdin(fd);
-                }
+                let res = || -> Result<(), Errno> {
+                    // Close the read side.
+                    close(comm.0)?;
 
-                if let Some((read, write)) = pkg.stdout {
-                    let _ = close(read);
-                    let _ = dup2_stdout(write);
-                } else if matches!(pkg.stdout_mode, StreamMode::Discard) {
-                    let _ = dup2_stdout(dup(NULL.as_fd()).unwrap());
-                }
-                #[cfg(feature = "fd")]
-                if let StreamMode::Fd(fd) = pkg.stdout_mode {
-                    let _ = dup2_stdout(fd);
-                }
+                    if let Some((read, write)) = pkg.stdin {
+                        close(write)?;
+                        dup2_stdin(read)?;
+                    } else if matches!(pkg.stdin_mode, StreamMode::Discard) {
+                        dup2_stdin(NULL.as_fd())?;
+                    }
+                    #[cfg(feature = "fd")]
+                    if let StreamMode::Fd(fd) = pkg.stdin_mode {
+                        dup2_stdin(fd)?;
+                    }
 
-                if let Some((read, write)) = pkg.stderr {
-                    let _ = close(read);
-                    let _ = dup2_stderr(write);
-                } else if matches!(pkg.stderr_mode, StreamMode::Discard) {
-                    let _ = dup2_stderr(dup(NULL.as_fd()).unwrap());
+                    if let Some((read, write)) = pkg.stdout {
+                        close(read)?;
+                        dup2_stdout(write)?;
+                    } else if matches!(pkg.stdout_mode, StreamMode::Discard) {
+                        dup2_stdout(NULL.as_fd())?;
+                    }
+                    #[cfg(feature = "fd")]
+                    if let StreamMode::Fd(fd) = pkg.stdout_mode {
+                        dup2_stdout(fd)?;
+                    }
+
+                    if let Some((read, write)) = pkg.stderr {
+                        close(read)?;
+                        dup2_stderr(write)?;
+                    } else if matches!(pkg.stderr_mode, StreamMode::Discard) {
+                        dup2_stderr(NULL.as_fd())?;
+                    }
+                    #[cfg(feature = "fd")]
+                    if let StreamMode::Fd(fd) = pkg.stderr_mode {
+                        dup2_stderr(fd)?;
+                    }
+
+                    #[cfg(feature = "fd")]
+                    for fd in fds {
+                        fcntl(fd, FcntlArg::F_SETFD(FdFlag::empty()))?;
+                    }
+
+                    prctl::set_pdeathsig(SIGTERM)?;
+
+                    // Drop modes
+                    #[cfg(feature = "user")]
+                    if let Some(mode) = pkg.mode {
+                        user::drop(mode)?;
+                    }
+
+                    if let Some(dir) = directory
+                        && env::set_current_dir(dir).is_err()
+                    {
+                        return Err(Errno::UnknownErrno);
+                    }
+
+                    clear_capabilities(&diff);
+
+                    if !new_privileges {
+                        prctl::set_no_new_privs()?;
+                    }
+
+                    #[cfg(feature = "landlock")]
+                    if let Some(landlock) = landlock
+                        && let Err(e) = landlock.restrict()
+                    {
+                        return match e {
+                            landlock::Error::Unsupported | landlock::Error::Io(_) => {
+                                Err(Errno::UnknownErrno)
+                            }
+                            landlock::Error::Errno(errno) => Err(errno),
+                        };
+                    }
+
+                    // Apply SECCOMP.
+                    // Because we can't just trust the application is able/willing to
+                    // apply a SECCOMP filter on it's own, we have to do it before the execve
+                    // call. That means the SECCOMP filter needs to either Allow, Log, Notify,
+                    // or some other mechanism to let the process to spawn.
+                    #[cfg(feature = "seccomp")]
+                    if let Some(filter) = filter {
+                        filter.load();
+                    }
+
+                    execve(cmd_c, &pkg.args_c, &pkg.envs)?;
+                };
+
+                // If we get here, res is *always* an error.
+                if let Err(e) = res() {
+                    let _ = write(comm.1, (e as i32).to_ne_bytes().as_slice());
                 }
-                #[cfg(feature = "fd")]
-                if let StreamMode::Fd(fd) = pkg.stderr_mode {
-                    let _ = dup2_stderr(fd);
-                }
-
-                #[cfg(feature = "fd")]
-                for fd in fds {
-                    let _ = fcntl(fd, FcntlArg::F_SETFD(FdFlag::empty()))?;
-                }
-
-                let _ = prctl::set_pdeathsig(SIGTERM);
-
-                // Drop modes
-                #[cfg(feature = "user")]
-                if let Some(mode) = pkg.mode {
-                    assert!(user::drop(mode).is_ok());
-                }
-
-                if let Some(dir) = directory {
-                    let _ = env::set_current_dir(dir);
-                }
-
-                clear_capabilities(&diff);
-
-                if no_new_privileges.load(Ordering::Relaxed) {
-                    assert!(prctl::set_no_new_privs().is_ok());
-                }
-
-                #[cfg(feature = "landlock")]
-                if let Some(landlock) = landlock {
-                    assert!(landlock.restrict().is_ok());
-                }
-
-                // Apply SECCOMP.
-                // Because we can't just trust the application is able/willing to
-                // apply a SECCOMP filter on it's own, we have to do it before the execve
-                // call. That means the SECCOMP filter needs to either Allow, Log, Notify,
-                // or some other mechanism to let the process to spawn.
-                #[cfg(feature = "seccomp")]
-                if let Some(filter) = filter {
-                    filter.load();
-                }
-
-                // Execve. Note that the unwrap will never fail; either this child
-                // is replaced with the exec call, or it fails.
-                execve(cmd_c, &pkg.args_c, &pkg.envs).expect("Failed to execute!");
-                unreachable!()
+                exit(127);
             }
         }
     }
@@ -1171,15 +1200,6 @@ impl Spawner {
     /// This mode is more limited in functionality, but avoids having to `fork` in userspace.
     #[allow(clippy::too_many_lines, clippy::unwrap_used, clippy::unreachable)]
     fn posix_spawn(pkg: SpawnPackage) -> Result<Handle, Error> {
-        let needs_null = matches!(pkg.stdin_mode, StreamMode::Discard)
-            || matches!(pkg.stdout_mode, StreamMode::Discard)
-            || matches!(pkg.stderr_mode, StreamMode::Discard);
-
-        let null = if needs_null {
-            Some(dup(NULL.as_fd())?)
-        } else {
-            None
-        };
         let mut file_actions = PosixSpawnFileActions::init()?;
 
         let stdin_fd = RawFd::from(STDIN_FILENO);
@@ -1190,7 +1210,7 @@ impl Spawner {
             file_actions.add_close(write.as_raw_fd())?;
             file_actions.add_dup2(read.as_raw_fd(), stdin_fd)?;
         } else if matches!(pkg.stdin_mode, StreamMode::Discard) {
-            file_actions.add_dup2(null.as_ref().unwrap().as_raw_fd(), stdin_fd)?;
+            file_actions.add_dup2(NULL.as_raw_fd(), stdin_fd)?;
         }
         #[cfg(feature = "fd")]
         if let StreamMode::Fd(fd) = &pkg.stdin_mode {
@@ -1201,7 +1221,7 @@ impl Spawner {
             file_actions.add_close(read.as_raw_fd())?;
             file_actions.add_dup2(write.as_raw_fd(), stdout_fd)?;
         } else if matches!(pkg.stdout_mode, StreamMode::Discard) {
-            file_actions.add_dup2(null.as_ref().unwrap().as_raw_fd(), stdout_fd)?;
+            file_actions.add_dup2(NULL.as_raw_fd(), stdout_fd)?;
         }
         #[cfg(feature = "fd")]
         if let StreamMode::Fd(fd) = &pkg.stdout_mode {
@@ -1212,7 +1232,7 @@ impl Spawner {
             file_actions.add_close(read.as_raw_fd())?;
             file_actions.add_dup2(write.as_raw_fd(), stderr_fd)?;
         } else if matches!(pkg.stderr_mode, StreamMode::Discard) {
-            file_actions.add_dup2(null.as_ref().unwrap().as_raw_fd(), stderr_fd)?;
+            file_actions.add_dup2(NULL.as_raw_fd(), stderr_fd)?;
         }
         #[cfg(feature = "fd")]
         if let StreamMode::Fd(fd) = &pkg.stderr_mode {

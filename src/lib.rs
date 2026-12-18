@@ -6,7 +6,7 @@ mod which;
 
 use caps::{CapSet, CapsHashSet};
 use log::warn;
-use nix::unistd::pipe;
+use nix::{fcntl::OFlag, unistd::pipe2};
 use std::{fs::File, os::fd::OwnedFd, sync::LazyLock};
 
 pub use handle::{Error as HandleError, Handle, Stream};
@@ -28,6 +28,9 @@ static SPAWNPOOL: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
         .build()
         .expect("Failed to initialize spawn pool")
 });
+
+/// All capabilities supported by the system.
+static ALL_CAPS: LazyLock<CapsHashSet> = LazyLock::new(caps::all);
 
 /// The current processes' Ambient Set.
 static AMBIENT: LazyLock<CapsHashSet> =
@@ -67,7 +70,7 @@ fn clear_capabilities(diff: &CapsHashSet) {
 fn cond_pipe(cond: &StreamMode) -> Result<Option<(OwnedFd, OwnedFd)>, SpawnError> {
     match cond {
         StreamMode::Pipe | StreamMode::Log(_) => {
-            let (r, w) = pipe()?;
+            let (r, w) = pipe2(OFlag::O_CLOEXEC)?;
             Ok(Some((r, w)))
         }
         _ => Ok(None),
@@ -232,14 +235,14 @@ mod tests {
     fn bench() -> Result<()> {
         use std::time::Instant;
         let start = Instant::now();
-        for _i in 0..100 {
+        for _i in 0..1000 {
             Spawner::abs("/usr/bin/true").spawn()?.wait()?;
         }
         let end = start.elapsed();
         println!("POSIX: {}", end.as_millis());
 
         let start = Instant::now();
-        for _i in 0..100 {
+        for _i in 0..1000 {
             Spawner::abs("/usr/bin/true")
                 .new_privileges(true)
                 .spawn()?

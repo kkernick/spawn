@@ -195,7 +195,6 @@ The `Handle` is almost entirely thread safe (Internally, the `Handle` is actuall
 
 * `wait` is the basic, most useful implementation. It consumes the handle, waits for the child, and returns the exit code. To prevent locking the entire program, it uses a signal handle to wake up from signals like `SIGINT` allowing your program to gracefully exit. This makes it unsafe to use in threaded environments! 
 * `wait_and` operates identically to `wait` (The latter calls the former), but instead of consuming the Handle, simply waits for it to exit. You can still use the `Handle`, hence the name. It cannot be used in threaded environments.
-* `wait_timeout` spawns a thread that raises a `SIGALRM` to interrupt the `wait` call after a defined period. It also uses signal handles for graceful response to a `SIGINT/TERM` (On top of `SIGALRM` and `SIGCHLD`), so cannot be used with threads.
 * `wait_blocking` is the only safe `wait` in threaded environments. It does not use signals. It cannot timeout. Therefore, it's inherently less safe than the above functions. A hung child will hang the parent, and signals will cause an abrupt termination that may leave the child as a zombie.
 
 ## Which

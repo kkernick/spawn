@@ -8,7 +8,7 @@ use log::warn;
 use nix::{
     errno::Errno,
     sys::{
-        signal::{Signal, kill, raise},
+        signal::{Signal, kill},
         wait::{WaitPidFlag, WaitStatus, waitpid},
     },
     unistd::Pid,
@@ -21,8 +21,6 @@ use std::{
     io::{self, Read, Write},
     os::fd::OwnedFd,
     sync::Arc,
-    thread::sleep,
-    time::Duration,
 };
 use thiserror::Error;
 
@@ -168,7 +166,7 @@ impl Stream {
                 if n > state.buffer.len() {
                     state.buffer.drain(..).collect()
                 } else {
-                    state.buffer.drain(..=n).collect()
+                    state.buffer.drain(..n).collect()
                 }
             }
             None => state.buffer.drain(..).collect(),
@@ -184,8 +182,8 @@ impl Stream {
         let mut state = self.shared.state.lock();
         loop {
             if let Some(pos) = state.buffer.iter().position(|&b| b == b'\n') {
-                let line = &Self::drain(&mut state, Some(pos))[..pos];
-                return Some(String::from_utf8_lossy(line).into_owned());
+                let line = Self::drain(&mut state, pos.checked_add(1));
+                return Some(String::from_utf8_lossy(&line[..pos]).into_owned());
             }
 
             if state.finished {
@@ -345,66 +343,6 @@ impl Handle {
         self.method
     }
 
-    /// Wait for the child to exit, with a timeout in case of no activity.
-    ///
-    /// Note that this function uses a signal handler to ensure it does not
-    /// hang the process, as well as efficiently wait the timeout. You cannot
-    /// use this function in multi-threaded environments.
-    ///
-    /// ## Errors
-    /// `Error::Comm`: If `waitpid` returns an error
-    pub fn wait_timeout(mut self, timeout: Duration) -> Result<i32, Error> {
-        if let Some(pid) = self.alive()? {
-            let mut signals = Signals::new([
-                signal::SIGTERM,
-                signal::SIGINT,
-                signal::SIGCHLD,
-                signal::SIGALRM,
-            ])?;
-
-            #[cfg(feature = "rayon")]
-            crate::SPAWNPOOL.spawn(move || {
-                sleep(timeout);
-                let _ = raise(Signal::SIGALRM);
-            });
-
-            #[cfg(not(feature = "rayon"))]
-            let _ = std::thread::spawn(move || {
-                sleep(timeout);
-                let _ = raise(Signal::SIGALRM);
-            });
-
-            'outer: loop {
-                for signal in signals.wait() {
-                    match signal {
-                        signal::SIGCHLD => match waitpid(pid, None) {
-                            Ok(status) => {
-                                self.child = None;
-                                if let WaitStatus::Exited(_, code) = status {
-                                    self.exit = code;
-                                    break 'outer;
-                                }
-                            }
-                            Err(Errno::ECHILD) => {
-                                self.child = None;
-                                self.exit = -1;
-                                break 'outer;
-                            }
-                            Err(e) => return Err(Error::Comm(e)),
-                        },
-                        signal::SIGALRM => return Err(Error::Timeout),
-                        _ => return Err(Error::Signal),
-                    }
-                }
-            }
-
-            // Collect the error code and return
-            self.wait()
-        } else {
-            Ok(self.exit)
-        }
-    }
-
     /// Wait for the child to exit, without consuming the `Handle`.
     ///
     /// Note that this function uses a signal handler to ensure it does not
@@ -421,9 +359,16 @@ impl Handle {
                         signal::SIGCHLD => match waitpid(pid, None) {
                             Ok(status) => {
                                 self.child = None;
-                                if let WaitStatus::Exited(_, code) = status {
-                                    self.exit = code;
-                                    break 'outer;
+                                match status {
+                                    WaitStatus::Exited(_, code) => {
+                                        self.exit = code;
+                                        break 'outer;
+                                    }
+                                    WaitStatus::Signaled(_, _, _) => {
+                                        self.exit = -1;
+                                        break 'outer;
+                                    }
+                                    _ => {}
                                 }
                             }
                             Err(Errno::ECHILD) => {
@@ -462,9 +407,16 @@ impl Handle {
                 match waitpid(pid, None) {
                     Ok(status) => {
                         self.child = None;
-                        if let WaitStatus::Exited(_, code) = status {
-                            self.exit = code;
-                            break 'outer;
+                        match status {
+                            WaitStatus::Exited(_, code) => {
+                                self.exit = code;
+                                break 'outer;
+                            }
+                            WaitStatus::Signaled(_, _, _) => {
+                                self.exit = -1;
+                                break 'outer;
+                            }
+                            _ => {}
                         }
                     }
                     Err(e) => return Err(Error::Comm(e)),

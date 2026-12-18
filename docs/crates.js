@@ -1,2 +1,2 @@
-window.ALL_CRATES = ["spawn"];
-//{"start":21,"fragment_lengths":[7]}
+window.ALL_CRATES = [{"c":"spawn"}];
+//{"start":21,"fragment_lengths":[13]}

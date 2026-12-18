@@ -6,7 +6,7 @@ edition = "2024"
 [features]
 default = []
 fd = []
-cache = []
+cache = ["dep:bitcode"]
 rayon = ["dep:rayon"]
 
 [dependencies]
@@ -20,8 +20,9 @@ log = { version = "0.4.27", default-features = false }
 nix = { version = "0.32.0", features = ["fs", "signal"], default-features = false }
 parking_lot = { version = "0.13.0", default-features = false }
 rayon = { version = "1.12.0", default-features = false, optional = true }
-signal-hook = { version = "0.4.4", features = ["iterator"], default-features = false }
+signal-hook = { version = "0.3.18", features = ["iterator"], default-features = false }
 thiserror = { version = "2.0.17", default-features = false }
+bitcode = { version = "0.6.9", default-features = false, optional = true }
 
 [dev-dependencies]
 anyhow = { version = "1.0.98", features = ["backtrace", "std"] }
@@ -42,11 +43,10 @@ mutex_integer = "warn"
 str_to_string = "warn"
 unreachable = "warn"
 use_debug = "warn"
-unused_results = "warn"
 unwrap_used = "warn"
 panic = "warn"
 infinite_loop = "warn"
-correctess = "warn"
+correctness = "warn"
 nursery = "warn"
 pedantic = "warn"
 suspicious = "warn"
