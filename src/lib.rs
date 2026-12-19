@@ -5,7 +5,7 @@ mod spawn;
 mod which;
 
 use caps::{CapSet, CapsHashSet};
-use log::warn;
+use log::{log_enabled, warn};
 use nix::{fcntl::OFlag, unistd::pipe2};
 use std::{fs::File, os::fd::OwnedFd, sync::LazyLock};
 
@@ -69,7 +69,11 @@ fn clear_capabilities(diff: &CapsHashSet) {
 #[inline]
 fn cond_pipe(cond: &StreamMode) -> Result<Option<(OwnedFd, OwnedFd)>, SpawnError> {
     match cond {
-        StreamMode::Pipe | StreamMode::Log(_) => {
+        StreamMode::Pipe => {
+            let (r, w) = pipe2(OFlag::O_CLOEXEC)?;
+            Ok(Some((r, w)))
+        }
+        StreamMode::Log(log) if log_enabled!(*log) => {
             let (r, w) = pipe2(OFlag::O_CLOEXEC)?;
             Ok(Some((r, w)))
         }

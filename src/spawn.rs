@@ -9,7 +9,7 @@ use crate::{
 };
 use caps::{Capability, CapsHashSet};
 use dashmap::{DashMap, mapref::one::RefMut};
-use log::trace;
+use log::{log_enabled, trace};
 use nix::{
     errno::{self, Errno},
     fcntl::OFlag,
@@ -1059,7 +1059,12 @@ impl Spawner {
     /// and capabilities, but *might* be slower than the `posix_spawn` mode.
     ///
     /// Which method is used depends on what features were enabled on the `Spawner`.
-    #[allow(clippy::unwrap_used, clippy::unreachable, unreachable_code)]
+    #[allow(
+        clippy::unwrap_used,
+        clippy::unreachable,
+        unreachable_code,
+        clippy::too_many_lines
+    )]
     fn fork_exec(
         pkg: SpawnPackage,
         set: &HashSet<Capability>,
@@ -1070,14 +1075,12 @@ impl Spawner {
         new_privileges: bool,
     ) -> Result<Handle, Error> {
         let cmd_c = &pkg.args_c[0];
-
         let diff: CapsHashSet = ALL_CAPS.difference(set).copied().collect();
 
         // Pipe to catch child errors in the parent.
         // If the child encounters an error, it reports it here.
         // IF the child successfully execve's, CLOEXEC closes the pipe, and the parent can continue.
         let comm = pipe2(OFlag::O_CLOEXEC)?;
-
         let fork = unsafe { fork() }.map_err(Error::Fork)?;
         match fork {
             ForkResult::Parent { child } => {
@@ -1100,7 +1103,6 @@ impl Spawner {
             }
             ForkResult::Child => {
                 let res = || -> Result<(), Errno> {
-                    // Close the read side.
                     close(comm.0)?;
 
                     if let Some((read, write)) = pkg.stdin {
@@ -1114,6 +1116,11 @@ impl Spawner {
                         dup2_stdin(fd)?;
                     }
 
+                    if let StreamMode::Log(log) = &pkg.stdout_mode
+                        && !log_enabled!(*log)
+                    {
+                        dup2_stdout(NULL.as_fd())?;
+                    }
                     if let Some((read, write)) = pkg.stdout {
                         close(read)?;
                         dup2_stdout(write)?;
@@ -1125,6 +1132,11 @@ impl Spawner {
                         dup2_stdout(fd)?;
                     }
 
+                    if let StreamMode::Log(log) = &pkg.stderr_mode
+                        && !log_enabled!(*log)
+                    {
+                        dup2_stderr(NULL.as_fd())?;
+                    }
                     if let Some((read, write)) = pkg.stderr {
                         close(read)?;
                         dup2_stderr(write)?;
@@ -1143,7 +1155,6 @@ impl Spawner {
 
                     prctl::set_pdeathsig(SIGTERM)?;
 
-                    // Drop modes
                     #[cfg(feature = "user")]
                     if let Some(mode) = pkg.mode {
                         user::drop(mode)?;
@@ -1217,7 +1228,11 @@ impl Spawner {
             file_actions.add_dup2(fd.as_raw_fd(), stdin_fd)?;
         }
 
-        if let Some((read, write)) = pkg.stdout.as_ref() {
+        if let StreamMode::Log(log) = &pkg.stdout_mode
+            && !log_enabled!(*log)
+        {
+            file_actions.add_dup2(NULL.as_raw_fd(), stdout_fd)?;
+        } else if let Some((read, write)) = pkg.stdout.as_ref() {
             file_actions.add_close(read.as_raw_fd())?;
             file_actions.add_dup2(write.as_raw_fd(), stdout_fd)?;
         } else if matches!(pkg.stdout_mode, StreamMode::Discard) {
@@ -1228,7 +1243,11 @@ impl Spawner {
             file_actions.add_dup2(fd.as_raw_fd(), stdout_fd)?;
         }
 
-        if let Some((read, write)) = pkg.stderr.as_ref() {
+        if let StreamMode::Log(log) = &pkg.stderr_mode
+            && !log_enabled!(*log)
+        {
+            file_actions.add_dup2(NULL.as_raw_fd(), stderr_fd)?;
+        } else if let Some((read, write)) = pkg.stderr.as_ref() {
             file_actions.add_close(read.as_raw_fd())?;
             file_actions.add_dup2(write.as_raw_fd(), stderr_fd)?;
         } else if matches!(pkg.stderr_mode, StreamMode::Discard) {
